@@ -77,17 +77,46 @@ usermod -aG docker "$TARGET_USER" || true
 export DEBIAN_FRONTEND=noninteractive
 log "Installing XFCE / x11vnc / noVNC ..."
 apt-get update -qq >/dev/null
-apt-get install -y -qq --no-install-recommends \
+# Read everything we need from nvidia-smi BEFORE touching apt, so nothing below depends on it.
+DRV_VER=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader | head -1)
+BUSID=$(nvidia-smi --query-gpu=pci.bus_id --format=csv,noheader | head -1)   # 00000000:01:00.0
+# --no-remove: apt aborts instead of ever uninstalling a package (the GPU driver in particular)
+apt-get install -y -qq --no-remove --no-install-recommends \
   xfce4 xfce4-terminal x11vnc novnc websockify xterm dbus-x11 xauth \
   mesa-utils x11-xserver-utils git git-lfs curl openssl >>"$LOG" 2>&1
-# make sure the NVIDIA X driver matching the kernel driver is present
-DRV_MAJOR=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader | cut -d. -f1)
-dpkg -s "xserver-xorg-video-nvidia-${DRV_MAJOR}" >/dev/null 2>&1 || \
-  apt-get install -y -qq "xserver-xorg-video-nvidia-${DRV_MAJOR}" >>"$LOG" 2>&1 || \
-  log "WARN: could not install xserver-xorg-video-nvidia-${DRV_MAJOR}; Xorg may fall back to software"
+
+# NVIDIA X driver (nvidia_drv.so). Most Brev images already ship it. If it is missing, install
+# the package of the SAME flavor and version as the installed driver (e.g. -595-server), and only
+# if apt would not remove or upgrade any other NVIDIA package. Installing the wrong flavor
+# (xserver-xorg-video-nvidia-595 on a 595-server image) uninstalls the whole driver stack.
+have_nvidia_xdrv() {
+  [ -e /usr/lib/x86_64-linux-gnu/nvidia/xorg/nvidia_drv.so ] || [ -e /usr/lib/xorg/modules/drivers/nvidia_drv.so ]
+}
+if have_nvidia_xdrv; then
+  log "NVIDIA X driver already present (driver $DRV_VER); not installing any driver package"
+else
+  SMI_PKG=$(dpkg -S "$(readlink -f "$(command -v nvidia-smi)")" 2>/dev/null | head -1 | cut -d: -f1 || true)
+  case "$SMI_PKG" in
+    nvidia-utils-*)
+      XPKG="xserver-xorg-video-nvidia-${SMI_PKG#nvidia-utils-}"      # keeps the -server suffix
+      XVER=$(dpkg-query -W -f='${Version}' "$SMI_PKG")
+      SIM=$(apt-get install -s --no-install-recommends "$XPKG=$XVER" 2>&1 || true)
+      if grep -qE '^Remv |^Inst [^ ]*nvidia[^ ]* \[' <<<"$SIM" || ! grep -q "^Inst $XPKG " <<<"$SIM"; then
+        log "WARN: not installing $XPKG=$XVER (apt would remove/upgrade driver packages, or it is unavailable); Xorg may fall back to software"
+        echo "$SIM" >>"$LOG"
+      else
+        apt-get install -y -qq --no-remove --no-install-recommends "$XPKG=$XVER" >>"$LOG" 2>&1 || \
+          log "WARN: could not install $XPKG=$XVER; Xorg may fall back to software"
+      fi ;;
+    *) log "WARN: NVIDIA X driver missing and driver is not from nvidia-utils-* packages (owner: ${SMI_PKG:-none}); Xorg may fall back to software" ;;
+  esac
+fi
+# the driver must have survived the package step
+if ! nvidia-smi >/dev/null 2>&1; then
+  log "ERROR: nvidia-smi stopped working during package install; see /var/log/apt/history.log"; exit 1
+fi
 
 # ---------------------------------------------------------- 3. xorg.conf
-BUSID=$(nvidia-smi --query-gpu=pci.bus_id --format=csv,noheader | head -1)   # 00000000:01:00.0
 B=$((16#$(echo "$BUSID" | cut -d: -f2))); D=$((16#$(echo "$BUSID" | cut -d: -f3 | cut -d. -f1))); F=$(echo "$BUSID" | cut -d. -f2)
 W=${SCREEN%x*}; H=${SCREEN#*x}
 cat > /etc/X11/xorg.conf <<EOF
