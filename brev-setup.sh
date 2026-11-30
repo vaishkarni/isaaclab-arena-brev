@@ -323,21 +323,50 @@ if [ "$PREBUILD_IMAGE" = "1" ]; then
   fi
 fi
 
-# release/0.2.1 base image lacks pandas, which isaaclab_arena_gr00t/lerobot/convert_hdf5_to_lerobot.py imports.
-# Bake it into the image (docker commit) so the conversion works in the plain base container.
-# (the image entrypoint needs run_docker.sh's user variables, so bypass it and restore it on commit)
-if [ -n "$(docker images -q isaaclab_arena:latest 2>/dev/null)" ] && \
-   ! docker run --rm --entrypoint /isaac-sim/python.sh isaaclab_arena:latest -c "import pandas" >/dev/null 2>&1; then
-  log "Adding pandas to isaaclab_arena:latest (needed by convert_hdf5_to_lerobot.py) ..."
+# ---- post-build image repairs (docker commit; run_docker.sh reuses an existing image and never rebuilds it)
+arena_py_ok() { docker run --rm --entrypoint /isaac-sim/python.sh isaaclab_arena:latest -c "$1" >/dev/null 2>&1; }
+arena_image_patch() {  # $1 = label, $2 = bash commands run as root in a temporary container
+  # (the image entrypoint needs run_docker.sh's user variables, so bypass it and restore it on commit)
+  local EP CMD
   EP=$(docker inspect -f '{{json .Config.Entrypoint}}' isaaclab_arena:latest)
   CMD=$(docker inspect -f '{{json .Config.Cmd}}' isaaclab_arena:latest)
   [ "$CMD" = "null" ] && CMD="[]"   # the image has no CMD; entrypoint.sh then drops into a login shell
-  docker rm -f arena-pandas-fix >/dev/null 2>&1 || true
-  docker run -d --name arena-pandas-fix --entrypoint bash isaaclab_arena:latest -c "sleep 600" >/dev/null \
-    && docker exec arena-pandas-fix /isaac-sim/python.sh -m pip install -q pandas >>"$LOG" 2>&1 \
-    && docker commit --change "ENTRYPOINT $EP" --change "CMD $CMD" arena-pandas-fix isaaclab_arena:latest >/dev/null \
-    && log "pandas baked into isaaclab_arena:latest" || log "WARN: could not add pandas to the image"
-  docker rm -f arena-pandas-fix >/dev/null 2>&1 || true
+  docker rm -f arena-image-fix >/dev/null 2>&1 || true
+  docker run -d --name arena-image-fix --entrypoint bash isaaclab_arena:latest -c "sleep 1800" >/dev/null \
+    && docker exec -u 0 arena-image-fix bash -c "$2" >>"$LOG" 2>&1 \
+    && docker commit --change "ENTRYPOINT $EP" --change "CMD $CMD" arena-image-fix isaaclab_arena:latest >/dev/null \
+    && log "$1: baked into isaaclab_arena:latest" || log "WARN: $1 failed, see $LOG"
+  docker rm -f arena-image-fix >/dev/null 2>&1 || true
+}
+if [ -n "$(docker images -q isaaclab_arena:latest 2>/dev/null)" ]; then
+  # 1) torch. During the build `isaaclab.sh -i` resolves the unpinned `torch>=2.10` to the newest PyPI
+  #    release, which deletes Isaac Sim's bundled torch (pip_prebundle); the script then removes the new
+  #    one and skips the reinstall because the bundle's stale .dist-info still "satisfies" it. Result:
+  #    an image without torch (seen 2026-11-30, torch 2.15.0 on PyPI). Put the bundled version back.
+  if ! arena_py_ok "import torch, torchvision"; then
+    log "isaaclab_arena:latest has no working torch (upstream build drift); restoring Isaac Sim's bundled version ..."
+    arena_image_patch "torch restore" '
+      set -e
+      P=/isaac-sim/exts/omni.isaac.ml_archive/pip_prebundle
+      ver() { d=$(ls -d $P/$1-*.dist-info 2>/dev/null | head -1); v=${d##*/$1-}; v=${v%.dist-info}; echo "${v:-$2}"; }
+      T=$(ver torch 2.10.0+cu128); TV=$(ver torchvision 0.25.0+cu128); TA=$(ver torchaudio 2.10.0+cu128)
+      CU=${T##*+}; [ "$CU" = "$T" ] && CU=cu128
+      echo "restoring torch==$T torchvision==$TV torchaudio==$TA into $P"
+      rm -rf $P/torch-*.dist-info $P/torchvision-*.dist-info $P/torchaudio-*.dist-info
+      /isaac-sim/python.sh -m pip install --no-deps --upgrade --target $P \
+        "torch==${T%%+*}" "torchvision==${TV%%+*}" "torchaudio==${TA%%+*}" --index-url https://download.pytorch.org/whl/$CU
+      /isaac-sim/python.sh -c "import torch, torchvision; print(\"torch\", torch.__version__, \"torchvision\", torchvision.__version__)"
+    '
+  fi
+  # 2) pandas. The release/0.2.1 image lacks it; isaaclab_arena_gr00t/lerobot/convert_hdf5_to_lerobot.py imports it.
+  if ! arena_py_ok "import pandas"; then
+    log "Adding pandas to isaaclab_arena:latest (needed by convert_hdf5_to_lerobot.py) ..."
+    arena_image_patch "pandas" '/isaac-sim/python.sh -m pip install -q pandas'
+  fi
+  # final gate: say so loudly if the image still cannot run the workshop
+  arena_py_ok "import torch, torchvision, pandas, isaaclab_arena" \
+    && log "image self-check OK (torch, torchvision, pandas, isaaclab_arena import)" \
+    || log "ERROR: isaaclab_arena:latest fails its import self-check; the demo will not run. See $LOG"
 fi
 
 # ------------------------- 9b. Unitree G1 static apple-to-plate workflow staging
