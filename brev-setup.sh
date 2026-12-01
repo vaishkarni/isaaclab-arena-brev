@@ -81,8 +81,10 @@ apt-get update -qq >/dev/null
 DRV_VER=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader | head -1)
 BUSID=$(nvidia-smi --query-gpu=pci.bus_id --format=csv,noheader | head -1)   # 00000000:01:00.0
 # --no-remove: apt aborts instead of ever uninstalling a package (the GPU driver in particular)
+# xserver-xorg-core is listed explicitly: images whose driver came from NVIDIA's .run installer (AWS g7e)
+# ship nvidia_drv.so but no Xorg binary at all, and the desktop service then fails to start.
 apt-get install -y -qq --no-remove --no-install-recommends \
-  xfce4 xfce4-terminal x11vnc novnc websockify xterm dbus-x11 xauth \
+  xserver-xorg-core xfce4 xfce4-terminal x11vnc novnc websockify xterm dbus-x11 xauth \
   mesa-utils x11-xserver-utils git git-lfs curl openssl >>"$LOG" 2>&1
 
 # NVIDIA X driver (nvidia_drv.so). Most Brev images already ship it. If it is missing, install
